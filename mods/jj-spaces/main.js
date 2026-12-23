@@ -154,7 +154,8 @@ export default class Spaces extends View {
     this.checked[key] = Date.now();
     this.unsure.delete(key);
     try {
-      const rootResult = await exec("jj", ["--ignore-working-copy", "root"], { cwd, on });
+      // Rejects when jj isn't installed: carry on with git alone.
+      const rootResult = await exec("jj", ["--ignore-working-copy", "root"], { cwd, on }).catch(() => ({ code: 1 }));
       let jj = null;
       if (rootResult.code === 0) {
         const root = rootResult.stdout.trim();

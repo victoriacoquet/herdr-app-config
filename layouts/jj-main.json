@@ -157,25 +157,25 @@
                       "gap": 8,
                       "children": [
                         {
-                          "id": "jj-log-panel",
+                          "id": "git-log-panel",
                           "type": "block",
                           "size": {
                             "weight": 1
                           },
                           "min": 100,
                           "content": {
-                            "mod": "jj-log"
+                            "mod": "git-log"
                           }
                         },
                         {
-                          "id": "jj-changes-panel",
+                          "id": "git-changes-panel",
                           "type": "block",
                           "size": {
                             "weight": 2
                           },
                           "min": 180,
                           "content": {
-                            "mod": "jj-changes"
+                            "mod": "git-changes"
                           }
                         }
                       ]

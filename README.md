@@ -1,8 +1,11 @@
 # Herdr App configuration
 
 Personal Herdr App layout, mods, keybindings, and settings. The `jj-main`
-layout uses `jj-changes`, `jj-log`, `jj-spaces`, `my-agents`, `my-tabs`, `calendar`, and `pr-monitor` alongside
-Herdr's shipped mods. The Jujutsu panels require `jj` on Herdr's PATH.
+layout uses `git-changes`, `git-log`, `jj-spaces`, `my-agents`, `my-tabs`, `calendar`, `pr-monitor`, and `file-badges`
+alongside Herdr's shipped mods. The Changes panel shows the git log and uncommitted
+changes; its Commit button stages everything (`git add -A`) before committing.
+Click a commit hash in the log to copy it. The sidebar also shows Jujutsu
+workspaces when `jj` is installed, but doesn't need it.
 
 ## Sync
 
@@ -23,7 +26,7 @@ alone. The scripts exclude Herdr's generated `gpui-kit.d.ts`, `.DS_Store`, and
 mod error files, and preserve those excluded files at the destination. A sync
 overwrites differences in the chosen direction. When syncing to Herdr, the live
 zoom setting is preserved; on a new installation the repository default is used.
-Review `jj diff` before
+Review `git diff` before
 syncing from Herdr if the repo contains edits you want to keep.
 
 Herdr reloads changes live. After syncing to Herdr, check the mods with

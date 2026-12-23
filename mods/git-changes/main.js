@@ -1,6 +1,50 @@
 import { View, div, list } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, setShared } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, setShared, window } from "herdr";
+
+// The panels share data in one VM, but their host tasks belong to separate copies.
+const scans = globalThis[Symbol.for("herdr.repoStatus.v2")] ??= new Map();
+
+async function repoStatus(root, on, { after, visiting, urgent, allowInactive }, cx, current) {
+  const repo = JSON.stringify([on, root]), now = Date.now();
+  for (const [key, scan] of scans) {
+    if (scan.pollAt <= now || (!scan.pollAt && scan.task.is_done())) scans.delete(key);
+  }
+  while (current()) {
+    let scan = scans.get(repo);
+    const pending = scan && !scan.pollAt && !scan.task.is_done();
+    const reusable = scan?.status?.code === 0 && Date.now() < scan.pollAt
+      && (scan.started >= after || (!urgent && Date.now() < scan.watchAt));
+    if (!reusable && (!pending || (visiting && scan.started !== undefined && scan.started < after))) {
+      if (!allowInactive && window()?.active === false) return null;
+      const next = {};
+      next.task = cx.spawn(async cx => {
+        await cx.sleep(25); // Let both listeners for a watch batch join before starting Git.
+        if (!allowInactive && window()?.active === false) return;
+        next.started = Date.now();
+        try {
+          next.status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd: root, on });
+        } catch (error) {
+          next.error = error;
+        } finally {
+          const finished = Date.now(), duration = finished - next.started;
+          const delay = duration < 500 ? 0 : Math.min(60000, 5 * duration);
+          next.watchAt = finished + delay;
+          next.pollAt = finished + Math.max(10000, delay);
+          if (next.status?.code !== 0 && scans.get(repo) === next) scans.delete(repo);
+        }
+      });
+      scans.set(repo, next);
+      scan = next;
+    }
+    // Resume through our own host task, so another copy's close cannot cancel our follow-up work.
+    while (current() && !scan.pollAt && !scan.task.is_done()) await cx.sleep(50);
+    if (!current()) return null;
+    if (!scan.pollAt) continue; // The scanning copy closed or reloaded.
+    return scan;
+  }
+  return null;
+}
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
@@ -12,7 +56,7 @@ const key = () => JSON.stringify(location());
 // Reads write nothing under .git (no index refresh or lock, no fsmonitor cookie):
 // the folder watch would see it, and every refresh would start the next one.
 const DIFF_ADD = "#34d058", DIFF_DELETE = "#ff5f57";
-const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
+const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "--literal-pathspecs"];
 const countLines = (text) => text ? text.split("\n").length - Number(text.endsWith("\n")) : 0;
 
 // Classify by common repository conventions; each file belongs to one category.
@@ -44,7 +88,7 @@ export default class Changes extends View {
     this.files = []; this.rows = []; this.totals = null; this.message = ""; this.handle = cx.focus_handle();
     this.showTotal = localStorage.getItem("changes.showTotal") === "true"; setShared("changes.showTotal", this.showTotal);
     this.sectionOpen = {};
-    this.input = InputState.new({ placeholder: "Change description" });
+    this.input = InputState.new({ placeholder: "Commit message" });
     this.input.on("change", (_e, cx) => {
       const hadMessage = Boolean(this.message.trim());
       this.message = this.input.value();
@@ -54,74 +98,143 @@ export default class Changes extends View {
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => {
-      if (location().on || !this.watched) this.refresh(cx);
-    });
+    cx.timer.every(500, cx => this.refreshIfDue(cx));
   }
 
-  watch(root, cx) {
-    if (this.on || this.watched === root) return;
-    this.watched = root;
-    cx.spawn(async (cx) => {
-      try {
-        while (this.watched === root) {
-          await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
-        }
-      } catch { if (this.watched === root) this.watched = null; }
-    });
+  refreshIfDue(cx) {
+    const active = window()?.active !== false, context = this.context;
+    const refocused = active && this.windowActive === false;
+    this.windowActive = active;
+    if (!context) return;
+    if (refocused && (context.dirtyAt || !context.watch)) context.catchUp = true;
+    if (!active || this.loading || this.busy) return;
+    const now = Date.now();
+    if (context.catchUp || (context.dirtyAt && now >= context.watchAt) || now >= context.pollAt) this.refresh(cx);
   }
 
-  refresh(cx) {
-    if (this.loading || this.busy) return;
-    const { cwd, on } = location(), context = key();
-    if (context !== this.context) {
-      this.context = context; this.root = null; this.files = []; this.totals = null; this.open = null;
-      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.watched = null; this.closed = false; this.limited = false;
-    }
-    if (!cwd) return;
-    this.loading = true;
-    const before = JSON.stringify([this.root, this.files, this.totals, this.groupCounts, this.limited, this.error, this.open, this.rows]);
-    cx.spawn(async (cx) => {
+  watch(root, context, cx) {
+    if (context.on || context.watch?.root === root) return;
+    context.watch?.pending?.cancel();
+    const watch = { root };
+    context.watch = watch;
+    cx.spawn(async cx => {
       try {
-        const top = await exec("jj", ["--color=never", "root"], { cwd, on });
-        if (key() !== context) return;
-        if (top.code !== 0) { this.root = null; this.files = []; this.totals = null; this.setLines([]); this.open = null; this.error = "Not a Jujutsu repository"; return; }
-        const root = top.stdout.trim();
-        const status = await exec("jj", ["--color=never", "diff", "--summary"], { cwd: root, on });
-        if (status.code !== 0) throw new Error(status.stderr);
-        // Use structured statistics after the summary snapshots the working copy.
-        const template = 'self.diff().stat().files().map(|f| json({"path" => f.path(), "status" => f.status_char(), "add" => f.lines_added(), "del" => f.lines_removed()}) ++ "\\n").join("")';
-        const stat = await exec("jj", ["--ignore-working-copy", "--no-pager", "--color=never", "log", "-r", "@", "--no-graph", "-T", template], { cwd: root, on });
-        if (stat.code !== 0) throw new Error(stat.stderr || "Cannot read diff statistics");
-        const entries = stat.stdout.split("\n").filter(Boolean).map(line => JSON.parse(line));
-        const totals = {}, groupCounts = {};
-        for (const file of entries) {
-          const type = category(file.path);
-          groupCounts[type] = (groupCounts[type] || 0) + 1;
-          for (const key of ["Total", type]) {
-            totals[key] ??= { add: 0, del: 0 };
-            totals[key].add += file.add; totals[key].del += file.del;
+        while (this.context === context && context.watch === watch) {
+          watch.pending = watchFolder(root);
+          const paths = await watch.pending;
+          if (paths.length && context.watch === watch && this.current(context)) {
+            context.dirtyAt = Date.now() + 1;
+            this.refreshIfDue(cx);
           }
         }
-        totals.Total ??= { add: 0, del: 0 };
-        totals.Implementation ??= { add: 0, del: 0 };
-        const files = entries.slice(0, 1000);
-        if (key() !== context) return;
-        this.root = root; this.on = on; this.files = files; this.totals = totals; this.groupCounts = groupCounts; this.limited = entries.length > 1000; this.error = null;
-        this.watch(root, cx);
+      } catch {
+        if (context.watch === watch) context.watch = null;
+      }
+    });
+  }
+
+  // One visit to a folder: results from an earlier visit to the same folder are stale too.
+  current(context) {
+    return this.context === context && key() === context.key;
+  }
+
+  refresh(cx, force = false) {
+    const { cwd, on } = location(), next = key();
+    const visiting = next !== this.context?.key;
+    if (visiting) {
+      this.context?.watch?.pending?.cancel();
+      this.context = { key: next, on, dirtyAt: 0 }; this.root = null; this.files = []; this.totals = null; this.open = null;
+      this.setLines([]); this.message = ""; this.input.set_value(""); this.error = null; this.note = null; this.closed = false; this.limited = false;
+      this.loading = false;
+    }
+    // A load left behind in another folder (a slow git, a read that never ends) must not hold this one.
+    const context = this.context;
+    const now = Date.now();
+    if (!cwd) {
+      context.catchUp = false;
+      context.dirtyAt = 0;
+      context.pollAt = now + 10000;
+      return;
+    }
+    if (this.loading || this.busy) return;
+    if (force || (context.catchUp && !context.dirtyAt)) context.dirtyAt = now + 1;
+    const request = {
+      after: visiting ? now + 1 : context.dirtyAt || (context.lastStatus ?? -1) + 1,
+      visiting,
+      urgent: force || visiting || context.catchUp,
+      allowInactive: force || visiting,
+    };
+    context.catchUp = false;
+    context.pollAt = context.watchAt = now + 10000;
+    this.loading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        if (!this.current(context)) return;
+        if (top.code !== 0) { this.root = null; this.files = []; this.totals = null; this.setLines([]); this.open = null; this.error = "Not a git repository"; return; }
+        const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        this.watch(root, context, cx);
+        const scan = await repoStatus(root, on, request, cx, () => this.context === context);
+        if (!scan || !this.current(context)) return;
+        const { status, started, pollAt, watchAt } = scan;
+        context.lastStatus = started;
+        context.pollAt = pollAt;
+        context.watchAt = watchAt;
+        // A failed scan still answers the edit that asked for it: retrying at once would spin.
+        if (context.dirtyAt <= started) context.dirtyAt = 0;
+        if (scan.error) throw scan.error;
+        if (status.code !== 0) throw new Error(status.stderr);
+        if (request.urgent && request.after > started) context.catchUp = true;
+        const entries = status.stdout.split("\0").filter(Boolean), shown = entries.slice(0, 1000);
+        const tracked = shown.some(entry => !entry.startsWith("??"));
+        const hasHead = tracked && (await git(["rev-parse", "--verify", "HEAD"])).code === 0;
+        const stats = {};
+        const results = !tracked ? [] : hasHead ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])] : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
+        for (const result of results) {
+          if (result.code !== 0) throw new Error(result.stderr);
+          for (const entry of result.stdout.split("\0")) {
+            const [a, d, ...parts] = entry.split("\t");
+            if (!parts.length) continue;
+            const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
+            stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+          }
+        }
+        const files = [];
+        for (const entry of shown) {
+          const xy = entry.slice(0, 2), path = entry.slice(3), fresh = xy === "??";
+          const conflict = xy.includes("U") || xy === "AA" || xy === "DD";
+          const s = conflict ? "U" : xy.includes("D") ? "D" : fresh || xy.includes("A") ? "A" : "M";
+          const stat = stats[path] ?? { add: 0, del: 0 };
+          files.push({ path, status: s, fresh, ...stat });
+        }
+        // Git's statistics leave out untracked files: count their lines here.
+        // Binary and very large files can't be read as text and count as 0.
+        await Promise.all(files.filter(f => f.fresh).slice(0, 200).map(async f => {
+          const text = await readTextFile(`${root}/${f.path}`, { on }).catch(() => null);
+          if (text !== null && !text.includes("\0")) f.add = countLines(text);
+        }));
+        const totals = { Total: { add: 0, del: 0 }, Implementation: { add: 0, del: 0 } }, groupCounts = {};
+        for (const file of files) {
+          const type = category(file.path);
+          groupCounts[type] = (groupCounts[type] || 0) + 1;
+          for (const name of ["Total", type]) {
+            totals[name] ??= { add: 0, del: 0 };
+            totals[name].add += file.add; totals[name].del += file.del;
+          }
+        }
+        if (!this.current(context)) return;
+        this.root = root; this.on = on; this.hasHead = hasHead; this.files = files; this.totals = totals; this.groupCounts = groupCounts; this.limited = entries.length > 1000; this.error = null;
         if (this.open && !files.some((f) => f.path === this.open)) { this.open = null; this.setLines([]); }
         // The first file's diff shows until you pick another.
         if (!this.open && !this.closed && files.length) this.open = (files.find(f => category(f.path) === "Implementation") || files[0]).path;
         if (this.open) {
           try { await this.load(this.open, context); }
-          catch { if (key() === context) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
+          catch { if (this.current(context)) this.setLines(["Cannot preview this diff (too large or unreadable)"]); }
         }
-      } catch (e) { if (key() === context) this.error = String(e); }
+      } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
-        this.loading = false;
-        const after = JSON.stringify([this.root, this.files, this.totals, this.groupCounts, this.limited, this.error, this.open, this.rows]);
-        if (before !== after) cx.notify();
+        if (this.context === context) this.loading = false;
+        cx.notify();
       }
     });
   }
@@ -129,11 +242,22 @@ export default class Changes extends View {
   async load(path, context) {
     const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
     if (!file) return;
-    const r = await exec("jj", ["--color=never", "diff", "--git", "--", JSON.stringify(path)], { cwd: root, on });
-    if (r.code !== 0) throw new Error(r.stderr);
-    const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-    const lines = first < 0 ? ["No text diff available"] : all.slice(first);
-    if (key() === context && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
+    let lines;
+    if (file.fresh || (!this.hasHead && file.status === "A")) {
+      const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
+      else if (text.includes("\0")) lines = ["Binary file · no text diff"];
+      else {
+        file.add = countLines(text);
+        lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map(l => `+${l}`)];
+      }
+    } else {
+      const r = await exec("git", [...READ, "diff", ...(this.hasHead ? ["HEAD"] : []), "--no-ext-diff", "--no-textconv", "--no-color", "--", path], { cwd: root, on });
+      if (r.code !== 0) throw new Error(r.stderr);
+      const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
+      lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
+    }
+    if (this.current(context) && this.open === path) this.setLines(lines.slice(0, 1500).map(line => line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line));
   }
 
   setLines(lines) {
@@ -146,23 +270,25 @@ export default class Changes extends View {
     const context = this.context;
     if (this.open) cx.spawn(async (cx) => {
       try { await this.load(path, context); }
-      catch (e) { if (key() === context && this.open === path) this.note = `Cannot preview this diff (too large or unreadable): ${e}`; }
+      catch (e) { if (this.current(context) && this.open === path) this.note = `Cannot preview this diff (too large or unreadable): ${e}`; }
       cx.notify();
     });
     cx.notify();
   }
 
   commit(cx) {
-    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context !== key()) return;
+    if (!this.message.trim() || !this.root || this.busy || this.loading || this.context?.key !== key()) return;
     const root = this.root, on = this.on, context = this.context, message = this.message.trim();
     this.busy = true; this.note = null;
     cx.spawn(async (cx) => {
       try {
-        const r = await exec("jj", ["commit", "-m", message], { cwd: root, on });
-        if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        if (key() === context) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (key() === context) this.note = `Commit failed: ${e}`; }
-      finally { this.busy = false; this.refresh(cx); cx.notify(); }
+        for (const args of [["add", "-A"], ["commit", "-m", message]]) {
+          const r = await exec("git", args, { cwd: root, on });
+          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
+        }
+        if (this.current(context)) { this.message = ""; this.input.set_value(""); }
+      } catch (e) { if (this.current(context)) this.note = `Commit failed: ${e}`; }
+      finally { this.busy = false; this.refresh(cx, true); cx.notify(); }
     });
     cx.notify();
   }
@@ -175,7 +301,8 @@ export default class Changes extends View {
   }
 
   render(cx) {
-    if (key() !== this.context) this.refresh(cx);
+    if (key() !== this.context?.key) this.refresh(cx);
+    else this.refreshIfDue(cx);
     const t = theme();
     const count = this.totals && this.totals[this.showTotal ? "Total" : "Implementation"];
     const breakdown = this.totals && ["Implementation", "Tests", "Documentation", "Stories", "Generated", "Total"].filter(k => this.totals[k]).map(k => `${k}: +${this.totals[k].add} −${this.totals[k].del}`).join("\n");
@@ -216,7 +343,7 @@ export default class Changes extends View {
           .when(f.add > 0, (e) => e.child(div().flex_none().text_size(11).text_color(DIFF_ADD).child(`+${f.add}`))).when(f.del > 0, (e) => e.child(div().flex_none().text_size(11).text_color(DIFF_DELETE).child(`−${f.del}`)));
         }) : [];
         return [header, ...rows];
-      })).when(!this.files.length, (e) => e.child(div().p(8).whitespace_normal().text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No changes in the working copy" : "No folder")))))
+      })).when(!this.files.length, (e) => e.child(div().p(8).whitespace_normal().text_color(t.dim).child(this.error || (this.loading ? "Loading changes…" : this.root ? "No uncommitted changes" : "No folder")))))
       .when(this.limited, el => el.child(div().px(12).py(4).text_size(11).text_color(t.dim).child("Showing the first 1,000 changed files")))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? "JetBrains Mono").text_size(11)
         .child(list("changes-diff", this.rows.length, (i) => String(i),
